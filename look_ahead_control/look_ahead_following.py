@@ -15,7 +15,7 @@ from rclpy.qos import QoSProfile
 from pyproj import Proj
 
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Float64MultiArray, UInt16MultiArray
+from std_msgs.msg import Float64MultiArray, UInt16, UInt16MultiArray
 from geometry_msgs.msg import Twist
 
 from rcl_interfaces.msg import ParameterEvent
@@ -60,6 +60,12 @@ class LookAheadFollowing(Node):
         self.ch1_pwm = 1500
         self.ch2_pwm = 1500
         self.ch3_pwm = 1500
+        self.cte_integral = 0.0
+        self.itow = 0.0
+        self.rtk_status = 0
+        self.movingbase_status = 0
+        self.requested_mission_seq = None
+        self.mission_seq_lock = threading.Lock()
 
         # mav_modes
         self.mission_start = False
@@ -73,7 +79,9 @@ class LookAheadFollowing(Node):
         self.declare_parameter('Kd', 0.0)
         self.declare_parameter('look_ahead', 0.0)
         self.declare_parameter('pivot_threshold', 40.0)
-        self.declare_parameter('cte_threshold', 0.1)
+        self.declare_parameter('cte_i_limit', 1.5)
+        self.declare_parameter('cte_i_active', 0.8)
+        self.declare_parameter('cte_i_decay', 0.98)
         self.declare_parameter('wp_arrival_dist', 0.1)
         self.declare_parameter('wp_skip_dist', 0.8)
         self.declare_parameter('throttle_range', 250.0)
@@ -122,6 +130,10 @@ class LookAheadFollowing(Node):
             MavModes, '/mav/modes', self.mav_modes_callback,
             QoSProfile(depth=1))
 
+        self.create_subscription(
+            UInt16, '/mav/mission_set_current',
+            self.mission_set_current_callback, QoSProfile(depth=10))
+
         # Publishers
         self.auto_log_pub = self.create_publisher(
             AutoLog, '/auto_log', QoSProfile(depth=1))
@@ -159,6 +171,9 @@ class LookAheadFollowing(Node):
     def gnss_callback(self, msg):
         self.x = msg.utm_easting
         self.y = msg.utm_northing
+        self.itow = float(msg.itow)
+        self.rtk_status = msg.position_rtk_status
+        self.movingbase_status = msg.heading_rtk_status
 
         # heading_deg (ENU: East=0, CCW positive) → quaternion
         heading_rad = msg.heading_deg * np.pi / 180.0
@@ -192,6 +207,8 @@ class LookAheadFollowing(Node):
             self.waypoint_x = []
             self.waypoint_y = []
             self.waypoint_seq = []
+            with self.mission_seq_lock:
+                self.requested_mission_seq = None
 
         self.waypoint_seq.append(seq)
         self.waypoint_total_seq = total_seq
@@ -202,6 +219,49 @@ class LookAheadFollowing(Node):
             f"WP {seq}/{total_seq} cmd={command} "
             f"lat={latitude:.7f} lon={longitude:.7f} "
             f"UTM=({x:.2f}, {y:.2f})")
+
+    def mission_set_current_callback(self, msg):
+        """Store QGC current mission item requests for the control loop."""
+        requested_seq = int(msg.data)
+        with self.mission_seq_lock:
+            self.requested_mission_seq = requested_seq
+        self.get_logger().info(
+            f'MISSION_SET_CURRENT requested: seq={requested_seq}')
+
+    def consume_requested_mission_seq(self, current_seq):
+        """Apply a pending mission item switch and return the new loop seq."""
+        with self.mission_seq_lock:
+            requested_seq = self.requested_mission_seq
+            self.requested_mission_seq = None
+
+        if requested_seq is None:
+            return current_seq
+
+        if len(self.waypoint_x) < 2:
+            self.get_logger().warn(
+                f'MISSION_SET_CURRENT ignored before mission ready: '
+                f'seq={requested_seq}')
+            return current_seq
+
+        target_seq = requested_seq
+        if target_seq == 1 and len(self.waypoint_x) > 2:
+            target_seq = 2
+
+        if target_seq < 1 or target_seq >= len(self.waypoint_x):
+            self.get_logger().warn(
+                f'MISSION_SET_CURRENT ignored: seq={requested_seq} '
+                f'target={target_seq} valid=1..{len(self.waypoint_x) - 1}')
+            return current_seq
+
+        if target_seq == current_seq:
+            return current_seq
+
+        self.prev_relative_bearing = 0.0
+        self.cte_integral = 0.0
+        self.get_logger().info(
+            f'MISSION_SET_CURRENT applied: requested={requested_seq} '
+            f'seq={target_seq}')
+        return target_seq
 
     def _load_bridge_params(self):
         """Load saved QGC parameters from mavlink_bridge's persistence file."""
@@ -260,7 +320,9 @@ class LookAheadFollowing(Node):
         msg.kd = self._get_double_param('Kd')
         msg.look_ahead = self._get_double_param('look_ahead')
         msg.pivot_threshold = self._get_double_param('pivot_threshold')
-        msg.cte_threshold = self._get_double_param('cte_threshold')
+        msg.cte_i_limit = self._get_double_param('cte_i_limit')
+        msg.cte_i_active = self._get_double_param('cte_i_active')
+        msg.cte_i_decay = self._get_double_param('cte_i_decay')
         msg.wp_arrival_dist = self._get_double_param('wp_arrival_dist')
         msg.wp_skip_dist = self._get_double_param('wp_skip_dist')
 
@@ -406,6 +468,7 @@ class LookAheadFollowing(Node):
             if self.waypoint_total_seq != len(self.waypoint_seq) \
                     or self.waypoint_total_seq == 0:
                 seq = 1
+                self.cte_integral = 0.0
                 self.get_logger().info(
                     "mission_checker", throttle_duration_sec=1.0)
                 rate.sleep()
@@ -414,10 +477,13 @@ class LookAheadFollowing(Node):
             # mission_start checker (AUTO mode + ARM)
             if self.base_mode != ARDUPILOT_AUTO_BASE \
                     or self.custom_mode != ARDUPILOT_AUTO_CUSTOM:
+                self.cte_integral = 0.0
                 self.get_logger().info(
                     "mission_start_checker", throttle_duration_sec=1.0)
                 rate.sleep()
                 continue
+
+            seq = self.consume_requested_mission_seq(seq)
 
             # if a specific variable exists, proceed
             try:
@@ -435,8 +501,14 @@ class LookAheadFollowing(Node):
             kcte = self.get_parameter('Kcte').get_parameter_value().double_value
             look_ahead_dist = self.get_parameter(
                 'look_ahead').get_parameter_value().double_value
-            cte_threshold = self.get_parameter(
-                'cte_threshold').get_parameter_value().double_value
+            pivot_threshold = self.get_parameter(
+                'pivot_threshold').get_parameter_value().double_value
+            cte_i_limit = max(0.0, self.get_parameter(
+                'cte_i_limit').get_parameter_value().double_value)
+            cte_i_active = max(0.0, self.get_parameter(
+                'cte_i_active').get_parameter_value().double_value)
+            cte_i_decay = min(1.0, max(0.0, self.get_parameter(
+                'cte_i_decay').get_parameter_value().double_value))
             wp_arrival_dist = self.get_parameter(
                 'wp_arrival_dist').get_parameter_value().double_value
             wp_skip_dist = self.get_parameter(
@@ -481,7 +553,12 @@ class LookAheadFollowing(Node):
             rear_q_tf[3] = -front_q_tf[2]
 
             # calculate the target-angle (bearing) using look-ahead distance
-            bearing = np.arctan2(-pose_y_tf, look_ahead_dist)
+            # ILOS: bias the instantaneous CTE with an integral term (state
+            # carried over from the previous cycle in self.cte_integral) so
+            # a steady-state offset (e.g. current/wind) is driven out.
+            cross_track_error = -pose_y_tf
+            ilos_cte = cross_track_error + kcte * self.cte_integral
+            bearing = np.arctan2(ilos_cte, look_ahead_dist)
             bearing_q = quaternion_from_euler(0, 0, bearing)
 
             # calculate the minimal yaw error, and decide forward or backward
@@ -516,14 +593,26 @@ class LookAheadFollowing(Node):
 
             # calculate the steering value
             p_output = kp * relative_bearing
-            cte_output = kcte * pose_y_tf
             kd = self.get_parameter('Kd').get_parameter_value().double_value
             d_output = kd * (relative_bearing - self.prev_relative_bearing)
             self.prev_relative_bearing = relative_bearing
 
             pid_value = p_output + d_output
-            if abs(pose_y_tf) < cte_threshold:
-                pid_value = p_output + d_output - cte_output
+
+            # ILOS integral update (state used by *next* cycle's bearing).
+            # Freeze/decay during pivot turns and once outside cte_i_active
+            # to avoid winding up while far off the leg or spinning in place.
+            is_pivot = abs(relative_bearing) > pivot_threshold
+            if is_pivot:
+                self.cte_integral *= cte_i_decay
+            elif cte_i_active > 0.0 \
+                    and abs(cross_track_error) <= cte_i_active:
+                self.cte_integral += cross_track_error / FREQUENCY
+            else:
+                self.cte_integral *= cte_i_decay
+            self.cte_integral = max(
+                -cte_i_limit, min(cte_i_limit, self.cte_integral))
+            i_output = kcte * self.cte_integral
 
             # publish rc_pwm (primary) and cmd_vel (derived)
             self.control_publish(relative_bearing, translation, pid_value)
@@ -531,6 +620,9 @@ class LookAheadFollowing(Node):
             # publish auto_log
             auto_log_msg = AutoLog()
             auto_log_msg.stamp = self.get_clock().now().to_msg()
+            auto_log_msg.itow = self.itow
+            auto_log_msg.rtk_status = self.rtk_status
+            auto_log_msg.movingbase_status = self.movingbase_status
             auto_log_msg.waypoint_seq = seq
             auto_log_msg.waypoint_start_x = \
                 self.waypoint_x[seq - 1] if seq > 0 else 0.0
@@ -546,12 +638,16 @@ class LookAheadFollowing(Node):
             auto_log_msg.tf_waypoint_y = float(wp_y_tf)
             auto_log_msg.tf_pose_x = float(pose_x_tf)
             auto_log_msg.tf_pose_y = float(pose_y_tf)
-            auto_log_msg.cross_track_error = float(-pose_y_tf)
+            auto_log_msg.cross_track_error = float(cross_track_error)
             auto_log_msg.kp = kp
             auto_log_msg.kcte = kcte
             auto_log_msg.look_ahead_dist = look_ahead_dist
+            auto_log_msg.cte_i_active = cte_i_active
+            auto_log_msg.cte_i_limit = cte_i_limit
+            auto_log_msg.cte_i_decay = cte_i_decay
             auto_log_msg.p_output = float(p_output)
-            auto_log_msg.cte_output = float(cte_output)
+            auto_log_msg.i_output = float(i_output)
+            auto_log_msg.cte_output = float(ilos_cte)
             auto_log_msg.kd = kd
             auto_log_msg.d_output = float(d_output)
             auto_log_msg.relative_bearing = float(relative_bearing)
@@ -567,6 +663,7 @@ class LookAheadFollowing(Node):
                 pre_wp_x = self.waypoint_x[seq]
                 pre_wp_y = self.waypoint_y[seq]
                 seq = seq + 1
+                self.cte_integral = 0.0
                 try:
                     a = np.array([pre_wp_x, pre_wp_y])
                     b = np.array([self.waypoint_x[seq],
@@ -610,6 +707,7 @@ class LookAheadFollowing(Node):
                 auto_log_msg.waypoint_seq = 0
                 self.auto_log_pub.publish(auto_log_msg)
 
+                self.cte_integral = 0.0
                 self.get_logger().info("disarmed — ready for re-arm")
                 seq = 1
                 continue

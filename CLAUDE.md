@@ -41,8 +41,22 @@ No functional unit tests exist yet — only ament linting (flake8, pep257, copyr
 **Control loop state machine** (in `loop()`):
 1. Wait for all waypoints received (`mission_checker`)
 2. Wait for mission start + arm state (`mission_start_checker`)
-3. Run look-ahead control (coordinate transform → bearing → PI steering → publish)
-4. Advance waypoints on arrival; break on mission complete
+3. Apply any pending `/mav/mission_set_current` request (`consume_requested_mission_seq()`) — jumps `seq` to the requested waypoint if the mission is loaded and the target is in range, resets `prev_relative_bearing`
+4. Run look-ahead control (coordinate transform → ILOS bearing → PD steering → publish)
+5. Advance waypoints on arrival; break on mission complete
+
+`mission_set_current_callback()` stores the latest requested seq under `mission_seq_lock` (set from the spin thread, consumed from the control loop thread); a new mission (`seq == 0` on `/mav/mission`) clears any pending request.
+
+**Guidance law — Integral Line-Of-Sight (ILOS):** the target course angle is computed as
+`bearing = atan2(CTE + Kcte * cte_integral, look_ahead)`, where `CTE` is the instantaneous
+cross-track error (m) in the path-aligned frame and `self.cte_integral` is a leaky, clamped
+integral of `CTE` carried across loop iterations (updated once per cycle from the *previous*
+cycle's `relative_bearing`/pivot state, so it feeds the *next* cycle's bearing — a one-cycle,
+100 ms lag). This biases the LOS point to eliminate steady-state cross-track offset (current,
+wind, trim). `Kp`/`Kd` then act only on the resulting heading error (`relative_bearing`); there
+is no separate additive CTE term in `pid_value` anymore. Integral state resets to 0 on: mission
+not loaded/started, a `MISSION_SET_CURRENT` jump, each waypoint advance (incl. skip-advance),
+and mission end/disarm — matching the existing `prev_relative_bearing` reset points.
 
 ### ROS2 Interface
 
@@ -52,9 +66,10 @@ No functional unit tests exist yet — only ament linting (flake8, pep257, copyr
 | Sub | `/gnss` | `bme_common_msgs/GnssSolution` | GNSS solution with UTM + heading. Used when `odom_source=gnss` |
 | Sub | `/mav/mission` | `std_msgs/Float64MultiArray` | `[seq, total_seq, command, lat, lon]` from mavlink_bridge |
 | Sub | `/mav/modes` | `bme_common_msgs/MavModes` | mission_start, base_mode, custom_mode |
+| Sub | `/mav/mission_set_current` | `std_msgs/UInt16` | QGC "Mission Set Current" request (target waypoint seq). Applied on the next control loop iteration. Note: mavlink_ros2_bridge does not yet publish this topic (MAVLink `MISSION_SET_CURRENT` parsing is unimplemented there) — the subscriber is wired but currently has no publisher. |
 | Pub | `/rc_pwm` | `std_msgs/UInt16MultiArray` | **Primary output.** `[ch1_pwm, ch2_pwm]` — meaning depends on `driver_mix` mode |
 | Pub | `/cmd_vel` | `geometry_msgs/Twist` | Secondary output. linear.x + angular.z derived from PWM values |
-| Pub | `/auto_log` | `bme_common_msgs/AutoLog` | Telemetry: waypoints, CTE, PID values, steering |
+| Pub | `/auto_log` | `bme_common_msgs/AutoLog` | Telemetry: RTK status (itow/rtk_status/movingbase_status from GnssSolution, `odom_source=gnss` only), waypoints, CTE, PID values, steering |
 
 ### Parameters
 
@@ -65,10 +80,13 @@ All parameters are double type for MAVLink GCS (QGroundControl) compatibility. D
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `Kp` | 0.0 | Proportional gain (steering_ang in degrees) |
-| `Kcte` | 0.0 | Cross-track error gain (lateral offset in meters) |
-| `look_ahead` | 0.0 | Look-ahead distance (m) |
-| `pivot_threshold` | 40.0 | Yaw error threshold for pivot turn (degrees) |
-| `cte_threshold` | 0.1 | Lateral distance threshold to enable CTE correction (m) |
+| `Kd` | 0.0 | Derivative gain on relative_bearing |
+| `Kcte` | 0.0 | **ILOS integral gain.** Scales `cte_integral` (state, meters) before it is added to the instantaneous cross-track error inside the LOS bearing calc: `bearing = atan2(CTE + Kcte * cte_integral, look_ahead)`. 0.0 = pure (non-integral) LOS |
+| `look_ahead` | 0.0 | Look-ahead distance (m), the Δ in the LOS/ILOS bearing calc |
+| `pivot_threshold` | 40.0 | Yaw error threshold for pivot turn (degrees). Also freezes/decays the ILOS integral while pivoting |
+| `cte_i_active` | 0.8 | ILOS: CTE range (m) within which the integral accumulates each cycle; outside it (or while pivoting) the integral decays instead |
+| `cte_i_limit` | 1.5 | ILOS: clamp on the accumulated cross-track integral (m·s) |
+| `cte_i_decay` | 0.98 | ILOS: per-cycle multiplicative decay applied to the integral when not accumulating (anti-windup) |
 | `wp_arrival_dist` | 0.1 | Waypoint arrival distance along path axis (m) |
 | `wp_skip_dist` | 0.8 | Skip consecutive waypoints closer than this (m) |
 
